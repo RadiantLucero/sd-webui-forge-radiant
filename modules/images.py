@@ -34,7 +34,16 @@ def get_font(fontsize: int):
     return ImageFont.truetype(roboto_ttf_file, fontsize)
 
 
-def image_grid(imgs, batch_size=1, rows=None):
+class GridTooLarge(ValueError):
+    pass
+
+
+def check_grid_size(size, max_pixels):
+    if max_pixels is not None and size[0] * size[1] > max_pixels:
+        raise GridTooLarge(f"Grid of {size[0]}x{size[1]} pixels exceeds Maximum Grid Size ({max_pixels / 1e6:g} MP)")
+
+
+def image_grid(imgs, batch_size=1, rows=None, *, max_pixels=None):
     if rows is None:
         if opts.n_rows > 0:
             rows = opts.n_rows
@@ -57,7 +66,9 @@ def image_grid(imgs, batch_size=1, rows=None):
 
     w, h = map(max, zip(*(img.size for img in imgs)))
     grid_background_color = ImageColor.getcolor(opts.grid_background_color, "RGBA")
-    grid = Image.new("RGBA", size=(params.cols * w, params.rows * h), color=grid_background_color)
+    size = (params.cols * w, params.rows * h)
+    check_grid_size(size, max_pixels)
+    grid = Image.new("RGBA", size=size, color=grid_background_color)
 
     for i, img in enumerate(params.imgs):
         img_w, img_h = img.size
@@ -149,7 +160,8 @@ class GridAnnotation:
         self.size = None
 
 
-def draw_grid_annotations(im, width, height, hor_texts, ver_texts, margin=0):
+def draw_grid_annotations(im, width, height, hor_texts, ver_texts, margin=0, *, max_pixels=None):
+    """With im=None, measure the annotated canvas without allocating it."""
 
     color_active = ImageColor.getcolor(opts.grid_text_active_color, "RGB")
     color_inactive = ImageColor.getcolor(opts.grid_text_inactive_color, "RGB")
@@ -171,7 +183,7 @@ def draw_grid_annotations(im, width, height, hor_texts, ver_texts, margin=0):
             fontsize = initial_fontsize
             while True:
                 bbox = drawing.multiline_textbbox((0, 0), line.text, font=fnt)
-                if (bbox[2] - bbox[0]) > line.allowed_width and fontsize > 0:
+                if (bbox[2] - bbox[0]) > line.allowed_width and fontsize > 1:
                     fontsize -= 1
                     fnt = get_font(fontsize)
                 else:
@@ -183,15 +195,15 @@ def draw_grid_annotations(im, width, height, hor_texts, ver_texts, margin=0):
 
             draw_y += line.size[1] + line_spacing
 
-    fontsize = (width + height) // 25
+    fontsize = max(1, (width + height) // 25)
     line_spacing = fontsize // 2
 
     fnt = get_font(fontsize)
 
     pad_left = 0 if sum([sum([len(line.text) for line in lines]) for lines in ver_texts]) == 0 else width * 3 // 4
 
-    cols = im.width // width
-    rows = im.height // height
+    cols = im.width // width if im is not None else len(hor_texts)
+    rows = im.height // height if im is not None else len(ver_texts)
 
     assert cols == len(hor_texts), f"bad number of horizontal texts: {len(hor_texts)}; must be {cols}"
     assert rows == len(ver_texts), f"bad number of vertical texts: {len(ver_texts)}; must be {rows}"
@@ -217,7 +229,12 @@ def draw_grid_annotations(im, width, height, hor_texts, ver_texts, margin=0):
 
     pad_top = 0 if sum(hor_text_heights) == 0 else max(hor_text_heights) + line_spacing * 2
 
-    result = Image.new("RGB", (im.width + pad_left + margin * (cols - 1), im.height + pad_top + margin * (rows - 1)), color_background)
+    w, h = im.size if im is not None else (cols * width, rows * height)
+    size = (w + pad_left + margin * (cols - 1), h + pad_top + margin * (rows - 1))
+    check_grid_size(size, max_pixels)
+    if im is None:
+        return size
+    result = Image.new("RGB", size, color_background)
 
     for row in range(rows):
         for col in range(cols):
@@ -668,7 +685,7 @@ def save_image_with_geninfo(image, geninfo, filename, extension=None, existing_p
         image.save(filename, format=image_format, quality=opts.jpeg_quality)
 
 
-def save_image(image, path, basename, seed=None, prompt=None, extension="png", info=None, short_filename=False, no_prompt=False, grid=False, pnginfo_section_name="parameters", p=None, existing_info=None, forced_filename=None, suffix="", save_to_dirs=None):
+def save_image(image, path, basename, seed=None, prompt=None, extension="png", info=None, short_filename=False, no_prompt=False, grid=False, pnginfo_section_name="parameters", p=None, existing_info=None, forced_filename=None, suffix="", save_to_dirs=None, *, small_copy_suffix=""):
     """Save an image.
 
     Args:
@@ -694,6 +711,8 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
             If specified, `basename` and filename pattern will be ignored.
         save_to_dirs (bool):
             If true, the image will be saved into a subdirectory of `path`.
+        small_copy_suffix (str):
+            Distinguish an optional downscaled JPEG copy from the original output.
 
     Returns: (fullfn, txt_fullfn)
         fullfn (`str`):
@@ -805,7 +824,7 @@ def save_image(image, path, basename, seed=None, prompt=None, extension="png", i
             except Exception:
                 image = image.resize(resize_to)
         try:
-            _ = _atomically_save_image(image, fullfn_without_extension, ".jpg")
+            _ = _atomically_save_image(image, fullfn_without_extension + small_copy_suffix, ".jpg")
         except Exception as e:
             errors.display(e, "saving image as downscaled JPG")
 

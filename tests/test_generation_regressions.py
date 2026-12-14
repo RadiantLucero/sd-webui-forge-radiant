@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from abc import abstractmethod
-from collections import namedtuple
+from collections import Counter, namedtuple
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 import gradio as gr
 import torch
-from PIL import Image, PngImagePlugin
+from PIL import Image, ImageColor, ImageDraw, ImageFont, PngImagePlugin
 
 from modules import img2img_alpha
 
@@ -47,6 +47,62 @@ def load_logic(path, namespace, names=None, methods=None):
 
 class Prompts(list):
     is_negative_prompt = False
+
+
+class XYZGridTests(unittest.TestCase):
+    def setUp(self):
+        opts = SimpleNamespace(grid_format="png", grid_background_color="white", grid_text_active_color="black", grid_text_inactive_color="grey")
+        images = dict(Image=Image, ImageDraw=ImageDraw, ImageColor=ImageColor, ImageFont=ImageFont, math=math, opts=opts, roboto_ttf_file=ROOT / "modules/Roboto-Regular.ttf",
+                      script_callbacks=SimpleNamespace(ImageGridLoopParams=namedtuple("Params", "imgs cols rows"), image_grid_callback=lambda p: None))
+        load_logic("modules/images.py", images, {"GridTooLarge", "check_grid_size", "image_grid", "draw_grid_annotations", "GridAnnotation", "get_font"})
+        self.saved = {}
+        self.opts = opts
+        images["save_image"] = lambda im, path, name, **kwargs: self.saved.update({name: im})
+        scope = dict(Image=Image, images=SimpleNamespace(**images), logger=Mock(), opts=opts, sqrt=math.sqrt, isqrt=math.isqrt, ceil=math.ceil)
+        load_logic("scripts/xyz_grid.py", scope, {"assemble_xyz_plot", "make_xyz_grids", "paged_xyz_grid"})
+        self.assemble = scope["assemble_xyz_plot"]
+
+    def plot(self, axes, limit, rows=1, legend=False, show=False, lone=False):
+        n = math.prod(map(len, axes))
+        cells = [Image.new("RGB", (32, 32), (i + 1, 30, 60)) for i in range(n)]
+        result = SimpleNamespace(images=cells.copy(), all_seeds=list(range(n)), all_prompts=["p"] * n, infotexts=list(map(str, range(n))), index_of_first_image=1)
+        new = Image.new
+
+        def bounded_new(mode, size, *args, **kwargs):
+            self.assertLessEqual(math.prod(size), limit, f"oversized intermediate: {size}")
+            return new(mode, size, *args, **kwargs)
+
+        with patch.object(Image, "new", bounded_new):
+            self.assemble(SimpleNamespace(outpath_grids="unused"), result, axes, ["main", *axes[2]], legend, 4, rows, limit, lone, show)
+        return result, cells
+
+    def test_wrapped_small_plot_and_padded_overflow(self):
+        axes = (list("abcde"), [""], [""])
+        self.opts.grid_save = True
+        result, _ = self.plot(axes, 6 * 32**2, rows=2)
+        self.assertEqual(list(self.saved), ["xyz_grid"])
+        self.assertEqual(result.images[0].size, (96, 64))
+
+        # All five cells alone fit, but the sixth (blank) slot, labels and margins do not.
+        result, cells = self.plot(axes, 5 * 32**2, rows=2, legend=True)
+        self.assertEqual(result.images, [self.saved["xyz_grid"]])
+        pages = [im for name, im in self.saved.items() if name.startswith("xyz_grid-page-")]
+        colors = Counter()
+        for page in pages:
+            colors.update({color: count for count, color in page.getcolors(page.width * page.height)})
+        self.assertEqual([colors[cell.getpixel((0, 0))] for cell in cells], [32**2] * 5)
+
+    def test_gallery_flags_preserve_xyz_order_and_do_not_enable_saving(self):
+        self.opts.grid_save = False
+        axes = (["a", "b"], ["y0", "y1"], ["z0", "z1"])
+        result, cells = self.plot(axes, 2 * 32**2, show=True, lone=True)
+        self.assertFalse(self.saved)
+        self.assertEqual(result.images[result.index_of_first_image:], cells)
+        self.assertEqual(len(result.images), len(result.infotexts))
+        self.assertGreater(result.index_of_first_image, 1)
+        overview = result.images[0].convert("RGB")
+        pixels = [overview.getpixel((x, y)) for y in (8, 24) for x in (8, 24, 40, 56)]
+        self.assertEqual(pixels, [cells[i].getpixel((0, 0)) for i in (0, 1, 4, 5, 2, 3, 6, 7)])
 
 
 class Krea2ConditioningTests(unittest.TestCase):

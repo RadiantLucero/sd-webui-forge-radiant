@@ -79,7 +79,7 @@ options_templates.update(
             "export_for_4chan": OptionInfo(True, "Save copies of large images as JPG").info("if the following limits are met"),
             "img_downscale_threshold": OptionInfo(4.0, "File Size limit for the above option", gr.Number).info("in MB"),
             "target_side_length": OptionInfo(4096, "Width/Height limit for the above option", gr.Number).info("in pixels"),
-            "img_max_size_mp": OptionInfo(100, "Maximum Grid Size", gr.Number).info("in megapixels; only affect <b>X/Y/Z Plot</b>"),
+            "img_max_size_mp": OptionInfo(100, "Maximum Grid Size", gr.Number).info("megapixels per <b>X/Y/Z Plot</b> grid; larger plots use a scaled overview and full-resolution pages"),
             "use_original_name_batch": OptionInfo(True, "During batch process in Extras tab, use the input filename for output filename"),
             "save_selected_only": OptionInfo(True, 'When using the "Save" button, only save the selected image'),
             "save_write_log_csv": OptionInfo(True, 'Write the generation parameters to a log.csv when saving images using the "Save" button'),

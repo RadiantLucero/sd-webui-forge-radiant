@@ -7,7 +7,7 @@ from collections import namedtuple
 from copy import copy
 from io import StringIO
 from itertools import chain, permutations
-from math import sqrt
+from math import ceil, isqrt, sqrt
 from typing import TypeVar
 
 import gradio as gr
@@ -384,11 +384,7 @@ if shared.cmd_opts.adv_samplers:
 # region Main
 
 
-def draw_xyz_grid(p, xs, ys, zs, x_labels, y_labels, z_labels, cell, draw_legend, include_lone_images, include_sub_grids, first_axes_processed, second_axes_processed, margin_size):
-    hor_texts = [[images.GridAnnotation(x)] for x in x_labels]
-    ver_texts = [[images.GridAnnotation(y)] for y in y_labels]
-    title_texts = [[images.GridAnnotation(z)] for z in z_labels]
-
+def process_xyz_cells(p, xs, ys, zs, cell, first_axes_processed, second_axes_processed, max_pixels):
     list_size = len(xs) * len(ys) * len(zs)
 
     processed_result = None
@@ -418,6 +414,7 @@ def draw_xyz_grid(p, xs, ys, zs, x_labels, y_labels, z_labels, cell, draw_legend
         idx = index(ix, iy, iz)
         if processed.images:
             # Non-empty list indicates some degree of success
+            images.check_grid_size(processed.images[0].size, max_pixels)
             processed_result.images[idx] = processed.images[0]
             processed_result.all_prompts[idx] = processed.prompt
             processed_result.all_seeds[idx] = processed.seed
@@ -471,31 +468,155 @@ def draw_xyz_grid(p, xs, ys, zs, x_labels, y_labels, z_labels, cell, draw_legend
         logger.error("draw_xyz_grid failed to return any processed image...")
         return Processed(p, [])
 
-    z_count = len(zs)
-
-    for i in range(z_count):
-        start_index = (i * len(xs) * len(ys)) + i
-        end_index = start_index + len(xs) * len(ys)
-        grid = images.image_grid(processed_result.images[start_index:end_index], rows=len(ys))
-        if draw_legend:
-            grid_max_w, grid_max_h = map(max, zip(*(img.size for img in processed_result.images[start_index:end_index])))
-            grid = images.draw_grid_annotations(grid, grid_max_w, grid_max_h, hor_texts, ver_texts, margin_size)
-        processed_result.images.insert(i, grid)
-        processed_result.all_prompts.insert(i, processed_result.all_prompts[start_index])
-        processed_result.all_seeds.insert(i, processed_result.all_seeds[start_index])
-        processed_result.infotexts.insert(i, processed_result.infotexts[start_index])
-
-    z_grid = images.image_grid(processed_result.images[:z_count], rows=1)
-    z_sub_grid_max_w, z_sub_grid_max_h = map(max, zip(*(img.size for img in processed_result.images[:z_count])))
-    if draw_legend:
-        z_grid = images.draw_grid_annotations(z_grid, z_sub_grid_max_w, z_sub_grid_max_h, title_texts, [[images.GridAnnotation()]])
-    processed_result.images.insert(0, z_grid)
-    # TODO: Deeper aspects of the program rely on grid info being misaligned between metadata arrays, which is not ideal
-    # processed_result.all_prompts.insert(0, processed_result.all_prompts[0])
-    # processed_result.all_seeds.insert(0, processed_result.all_seeds[0])
-    processed_result.infotexts.insert(0, processed_result.infotexts[0])
-
     return processed_result
+
+
+def make_xyz_grids(cells, labels, draw_legend, margin, target_rows, max_pixels):
+    xs, ys, zs = labels
+    plane = len(xs) * len(ys)
+
+    def grid(items, x_labels, y_labels, gap):
+        im = images.image_grid(items, rows=len(y_labels), max_pixels=max_pixels)
+        if draw_legend:
+            w, h = map(max, zip(*(item.size for item in items)))
+            im = images.draw_grid_annotations(im, w, h, [[images.GridAnnotation(str(x))] for x in x_labels], [[images.GridAnnotation(str(y))] for y in y_labels], gap, max_pixels=max_pixels)
+        return im
+
+    subgrids = []
+    max_w = max_h = 0
+    for i in range(0, len(cells), plane):
+        sub = grid(cells[i:i + plane], xs, ys, margin)
+        max_w, max_h = max(max_w, sub.width), max(max_h, sub.height)
+        images.check_grid_size((max_w * len(zs), max_h), max_pixels)
+        subgrids.append(sub)
+    main = grid(subgrids, zs, [""], 0)
+    if target_rows > 1:
+        cols = ceil(len(xs) / target_rows)
+        width = main.width // len(xs) * cols
+        size = (width, main.height * target_rows)
+        images.check_grid_size(size, max_pixels)
+        logger.info(f"Converting to {cols}x{target_rows} grid...")
+        wrapped = Image.new("RGB", size, "white")
+        for row in range(target_rows):
+            left = row * width
+            if left < main.width:
+                wrapped.paste(main.crop((left, 0, min(left + width, main.width), main.height)), (0, row * main.height))
+        main = wrapped
+    return [main, *subgrids]
+
+
+def paged_xyz_grid(p, processed, labels, info, draw_legend, margin, target_rows, max_pixels, include_lone_images, include_sub_grids):
+    xs, ys, zs = labels
+    nx, ny, nz = len(xs), len(ys), len(zs)
+    cols = ceil(nx / target_rows) if target_rows > 1 else nx
+    rows = target_rows if target_rows > 1 else ny
+    gap = margin if draw_legend else 0
+    cells = processed.images
+    captions = [" / ".join(str(s) for s in (z, y, x) if str(s)) if draw_legend else "" for z in zs for y in ys for x in xs]
+
+    def tile(i, measure=False):
+        im = cells[i]
+        if not captions[i]:
+            images.check_grid_size(im.size, max_pixels)
+            return im.size if measure else im
+        return images.draw_grid_annotations(None if measure else im, *im.size, [[images.GridAnnotation(captions[i])]], [[images.GridAnnotation()]], max_pixels=max_pixels)
+
+    # Measure real cell sizes and captions before allocating either output.
+    try:
+        sizes = [tile(i, measure=True) for i in range(len(cells))]
+    except images.GridTooLarge as e:
+        raise ValueError(f"A single X/Y/Z cell cannot fit on a full-resolution detail page. Increase Maximum Grid Size or disable Draw legend. {e}") from e
+    w, h = map(max, zip(*sizes))
+    slot_budget = max_pixels // (cols * rows * nz)
+    if not slot_budget:
+        raise ValueError("Maximum Grid Size is too small for even a one-pixel preview of every X/Y/Z cell")
+    scale = min(1.0, sqrt(slot_budget / ((w + gap) * (h + gap))))
+    sw = min(slot_budget, max(1, int((w + gap) * scale)))
+    sh = min(slot_budget // sw, max(1, int((h + gap) * scale)))
+    mode = "RGB" if draw_legend else "RGBA"
+    background = opts.grid_background_color
+    overview = Image.new(mode, (cols * nz * sw, rows * sh), background)
+
+    # Prefer roughly square detail pages. Mixed cell sizes may fit individually
+    # even if the widest and tallest cells' combined bounding box does not.
+    page_cols = min(cols, max(1, (isqrt(max_pixels) + gap) // (w + gap)))
+    page_rows = min(rows, max(1, (max_pixels // (page_cols * (w + gap) - gap) + gap) // (h + gap)))
+    page_cols = min(cols, max(1, (max_pixels // (page_rows * (h + gap) - gap) + gap) // (w + gap)))
+
+    def save(im, name, infotext):
+        images.save_image(im, p.outpath_grids, name, info=infotext, extension=opts.grid_format, prompt=processed.all_prompts[0], seed=processed.all_seeds[0], grid=True, p=processed, short_filename=True, small_copy_suffix="-small")
+
+    gallery = [overview]
+    infotexts = [info]
+    number = 0
+    for z in range(nz):
+        for top in range(0, rows, page_rows):
+            for left in range(0, cols, page_cols):
+                right, bottom = min(left + page_cols, cols), min(top + page_rows, rows)
+                indices = [(r, c, z * nx * ny + r * cols + c) for r in range(top, bottom) for c in range(left, right) if r * cols + c < nx * ny]
+                if not indices:
+                    continue
+                number += 1
+                page = None
+                if opts.grid_save or include_sub_grids:
+                    pw, ph = map(max, zip(*(sizes[i] for _, _, i in indices)))
+                    size = ((right - left) * (pw + gap) - gap, (bottom - top) * (ph + gap) - gap)
+                    images.check_grid_size(size, max_pixels)
+                    page = Image.new(mode, size, background)
+                for r, c, i in indices:
+                    im = tile(i)
+                    if page is not None:
+                        page.paste(im, ((c - left) * (pw + gap) + (pw - im.width) // 2, (r - top) * (ph + gap) + (ph - im.height) // 2))
+                    tw = min(sw, max(1, int(im.width * scale)))
+                    th = min(sh, max(1, int(im.height * scale)))
+                    thumb = im.resize((tw, th), Image.Resampling.LANCZOS, reducing_gap=3) if im.size != (tw, th) else im
+                    overview.paste(thumb, ((z * cols + c) * sw + (sw - tw) // 2, r * sh + (sh - th) // 2))
+                    if not include_lone_images:
+                        cells[i] = None
+                if page is not None:
+                    text = f"{info}, Grid page: {number}, Grid Z: {z + 1}, Grid rows: {top + 1}-{bottom}, Grid columns: {left + 1}-{right}"
+                    if opts.grid_save:
+                        logger.info(f"Saving X/Y/Z detail page {number} ({page.width}x{page.height})")
+                        save(page, f"xyz_grid-page-{number:04d}", text)
+                    if include_sub_grids:
+                        gallery.append(page)
+                        infotexts.append(text)
+    if opts.grid_save:
+        save(overview, "xyz_grid", info)
+    processed.index_of_first_image = len(gallery)
+    processed.images = gallery + cells if include_lone_images else gallery
+    processed.infotexts = infotexts + processed.infotexts if include_lone_images else infotexts
+    return processed
+
+
+def assemble_xyz_plot(p, processed, labels, grid_infotext, draw_legend, margin, target_rows, max_pixels, include_lone_images, include_sub_grids):
+    grids = None
+    if sum(im.width * im.height for im in processed.images) <= max_pixels:
+        try:
+            grids = make_xyz_grids(processed.images, labels, draw_legend, margin, target_rows, max_pixels)
+        except images.GridTooLarge as e:
+            logger.debug(f"Switching to paged X/Y/Z layout: {e}")
+    if grids is None:
+        logger.info(f"Building paged X/Y/Z plot (maximum {max_pixels / 1e6:g} MP per grid)")
+        return paged_xyz_grid(p, processed, labels, grid_infotext[0], draw_legend, margin, target_rows, max_pixels, include_lone_images, include_sub_grids)
+
+    xs, ys, zs = labels
+    first_cells = range(0, len(processed.images), len(xs) * len(ys))
+    if opts.grid_save:
+        for g, grid in enumerate(grids):
+            if g and (not include_sub_grids or len(zs) == 1):
+                break
+            i = first_cells[max(0, g - 1)]
+            images.save_image(grid, p.outpath_grids, "xyz_grid", info=grid_infotext[g], extension=opts.grid_format, prompt=processed.all_prompts[i], seed=processed.all_seeds[i], grid=True, p=processed)
+    if include_sub_grids:
+        # Legacy consumers expect seeds/prompts for the sub-grids, but not the main grid.
+        processed.all_seeds[:0] = [processed.all_seeds[i] for i in first_cells]
+        processed.all_prompts[:0] = [processed.all_prompts[i] for i in first_cells]
+    else:
+        grids = grids[:1]
+    processed.images = grids + processed.images if include_lone_images else grids
+    processed.infotexts[:0] = grid_infotext[:len(grids)]
+    return processed
 
 
 class SharedSettingsStackHelper:
@@ -554,7 +675,7 @@ class Script(scripts.Script):
                     vary_seeds_z = gr.Checkbox(label="Vary seeds for Z", value=False, min_width=80, elem_id=self.elem_id("vary_seeds_z"), tooltip="Use different seeds for images along Z axis.")
             with gr.Column(variant="compact", scale=2):
                 include_lone_images = gr.Checkbox(label="Include Sub Images", value=False, elem_id=self.elem_id("include_lone_images"))
-                include_sub_grids = gr.Checkbox(label="Include Sub Grids", value=False, elem_id=self.elem_id("include_sub_grids"))
+                include_sub_grids = gr.Checkbox(label="Include Sub Grids", value=False, elem_id=self.elem_id("include_sub_grids"), tooltip="Show sub-grids or detail pages in the gallery. Oversized plots save all pages when grid saving is enabled.")
                 csv_mode = gr.Checkbox(label="Use text inputs instead of dropdowns", value=False, elem_id=self.elem_id("csv_mode"))
 
         with gr.Row(variant="compact", elem_id="swap_axes"):
@@ -754,10 +875,12 @@ class Script(scripts.Script):
             z_values = list_to_csv_string(z_values_dropdown)
         zs = process_axis(z_opt, z_values, z_values_dropdown)
 
-        # this could be moved to common code, but unlikely to be ever triggered anywhere else
-        Image.MAX_IMAGE_PIXELS = None  # disable check in Pillow and rely on check below to allow large custom image sizes
-        grid_mp = round(len(xs) * len(ys) * len(zs) * p.width * p.height / 1000000)
-        assert grid_mp < opts.img_max_size_mp, f"Error: Resulting grid would be too large ({grid_mp} MPixels) (max configured size is {opts.img_max_size_mp} MPixels)"
+        max_pixels = int(opts.img_max_size_mp * 1_000_000)
+        if max_pixels < 1:
+            raise ValueError("Maximum Grid Size must be positive")
+        if not any(opt.apply is apply_size for opt in (x_opt, y_opt, z_opt)):
+            images.check_grid_size((p.width, p.height), max_pixels)
+        Image.MAX_IMAGE_PIXELS = None  # allow user-configured grid sizes in Pillow
 
         def fix_axis_seeds(axis_opt, axis_list):
             if axis_opt.label in ["Seed", "Var. seed"]:
@@ -902,8 +1025,9 @@ class Script(scripts.Script):
 
             return res
 
+        labels = [[opt.format_value(p, opt, v) for v in values] for opt, values in ((x_opt, xs), (y_opt, ys), (z_opt, zs))]
         with SharedSettingsStackHelper():
-            processed = draw_xyz_grid(p, xs=xs, ys=ys, zs=zs, x_labels=[x_opt.format_value(p, x_opt, x) for x in xs], y_labels=[y_opt.format_value(p, y_opt, y) for y in ys], z_labels=[z_opt.format_value(p, z_opt, z) for z in zs], cell=cell, draw_legend=draw_legend, include_lone_images=include_lone_images, include_sub_grids=include_sub_grids, first_axes_processed=first_axes_processed, second_axes_processed=second_axes_processed, margin_size=margin_size)
+            processed = process_xyz_cells(p, xs, ys, zs, cell, first_axes_processed, second_axes_processed, max_pixels)
 
         # reset loading params to previous state
         refresh_loading_params_for_xyz_grid()
@@ -912,74 +1036,10 @@ class Script(scripts.Script):
             # It broke, no further handling needed
             return processed
 
-        z_count = len(zs)
+        target_count = 1
+        if y_type + z_type == 0:
+            target_count = row_count or isqrt(len(xs))
+        elif row_count > 1:
+            logger.error("Row Count currently only supports X-Axis...")
 
-        # Set the grid infotexts to the real ones with extra_generation_params (1 main grid + z_count sub-grids)
-        processed.infotexts[: 1 + z_count] = grid_infotext[: 1 + z_count]
-
-        if not include_lone_images:
-            # Don't need sub-images anymore, drop from list:
-            processed.images = processed.images[: z_count + 1]
-
-        def rearrange_image(original_image: Image.Image, target_count: int):
-            width, height = original_image.size
-            width_per_image = int(width // len(xs))
-
-            imgs_per_row = (len(xs) // target_count) + int(len(xs) % target_count != 0)
-            logger.info(f"Converting to {imgs_per_row}x{target_count} grid...")
-
-            new_width = width_per_image * imgs_per_row
-            new_height = height * target_count
-
-            new_image = Image.new("RGB", (new_width, new_height), "white")
-
-            for y in range(target_count):
-                row = original_image.crop(
-                    (
-                        y * (width_per_image * imgs_per_row),
-                        0,
-                        min(width, ((y + 1) * (width_per_image * imgs_per_row))),
-                        height,
-                    )
-                )
-                new_image.paste(row, (0, height * y))
-
-            return new_image
-
-        if row_count == 0:  # Automatic
-            if y_type + z_type > 0:
-                target_count = 1
-            else:
-                target_count = int(sqrt(len(xs)))
-                if target_count > 1:
-                    logger.debug(f"Automatically split into {target_count} rows")
-        else:
-            if y_type + z_type == 0:
-                target_count = row_count
-            else:
-                target_count = 1
-                if row_count > 1:
-                    logger.error("Row Count currently only supports X-Axis...")
-
-        if target_count > 1:
-            processed.images[0] = rearrange_image(processed.images[0], target_count)
-
-        if opts.grid_save:
-            # Auto-save main and sub-grids:
-            grid_count = z_count + 1 if z_count > 1 else 1
-            for g in range(grid_count):
-                # TODO: See previous comment about intentional data misalignment
-                adj_g = g - 1 if g > 0 else g
-                images.save_image(processed.images[g], p.outpath_grids, "xyz_grid", info=processed.infotexts[g], extension=opts.grid_format, prompt=processed.all_prompts[adj_g], seed=processed.all_seeds[adj_g], grid=True, p=processed)
-                if not include_sub_grids:  # if not include_sub_grids then skip saving after the first grid
-                    break
-
-        if not include_sub_grids:
-            # Done with sub-grids, drop all related information:
-            for _ in range(z_count):
-                del processed.images[1]
-                del processed.all_prompts[1]
-                del processed.all_seeds[1]
-                del processed.infotexts[1]
-
-        return processed
+        return assemble_xyz_plot(p, processed, labels, grid_infotext, draw_legend, margin_size, target_count, max_pixels, include_lone_images, include_sub_grids)

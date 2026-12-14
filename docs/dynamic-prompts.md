@@ -39,9 +39,22 @@ is off or **Enable Jinja2 templates** is on.
 Wildcards in the main prompt are still resolved by Dynamic Prompts for every
 cell. In combinatorial mode, such a cell produces several images. With **Show
 Grids in gallery** enabled, the cell shows a small grid of all of them;
-otherwise, it shows only the first. The plot's size check does not account for
-these cell grids. To get one image per cell and labeled values, put that
-wildcard on its own Prompt S/R axis as well.
+otherwise, it shows only the first. To get one image per cell and labeled
+values, put that wildcard on its own Prompt S/R axis as well.
+
+### Large X/Y/Z plots
+
+**Maximum Grid Size** (under **Saving Images/Grids**, default **100 MP**) is a
+limit per output grid, including legends, margins and empty slots. A plot
+that fits keeps its usual layout. Larger plots get a scaled overview and
+numbered detail pages with the cells at their original resolution. One cell
+with its caption must fit on a page; this also applies if a cell is itself a
+batch grid. The setting does not change the resolution of generated samples.
+
+With grid saving enabled, the overview and all detail pages are saved to the
+grid output directory. **Include Sub Grids** adds the detail pages to the
+gallery; **Include Sub Images** still adds the individual cells. Leave both
+off to see only the overview and to avoid retaining detail pages for display.
 
 ## Immediate variables in combinatorial generation
 
