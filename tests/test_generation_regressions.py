@@ -51,7 +51,7 @@ class Prompts(list):
 
 class Krea2ConditioningTests(unittest.TestCase):
     def setUp(self):
-        self.dynamic = SimpleNamespace(ref_latents=[], last_extra_generation_params={})
+        self.dynamic = SimpleNamespace(ref_latents=[], last_extra_generation_params={}, moss=False)
         opts = SimpleNamespace(
             data={}, CLIP_stop_at_last_layers=1, sdxl_crop_left=0, sdxl_crop_top=0,
             emphasis="Original", krea2_do_reference=True, persistent_cond_cache=True,

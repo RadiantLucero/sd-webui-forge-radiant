@@ -151,7 +151,7 @@ class ImageStitch(scripts.Script):
 
     def process(self, p: StableDiffusionProcessing, enable: bool, references: list[str | tuple[Image.Image, str]]):
         if enable and references and dynamic_args.can_reference():
-            references = self.extract_images(references)
+            references: list[Image.Image] = self.extract_images(references)
         else:
             references = []
 

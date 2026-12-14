@@ -42,6 +42,7 @@ class Krea2(ForgeDiffusionEngine):
         self.forge_objects_after_applying_lora = self.forge_objects.shallow_copy()
 
         self.is_wan = True
+        self.use_shift = True
 
         # Identity Edit and Moodboard state, armed by the sd-forge-krea2-edit / -moodboard extensions,
         # consumed by the next positive encode
